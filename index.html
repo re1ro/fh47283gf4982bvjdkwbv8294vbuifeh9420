@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-S1bFPT/WO+ivuybi9+sudQVm5hNmrsV06VZbJ564ipk='; img-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="description" content="Flow. Not connected.">
+<meta name="theme-color" content="#0b0d10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Flow">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Flow</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+<style>
+:root { color-scheme: dark; }
+html, body { margin: 0; min-height: 100%; background: #0b0d10; color: #e8eef5; font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+main { box-sizing: border-box; max-width: 480px; min-height: 100vh; margin: 0 auto; padding: 24px; display: flex; flex-direction: column; justify-content: center; }
+h1 { margin: 0 0 16px; font-size: 32px; font-weight: 600; }
+.status { margin: 0 0 8px; display: flex; align-items: center; gap: 8px; color: #ffb454; font-weight: 500; }
+.dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: #ffb454; }
+.note { margin: 0; color: #9aa6b2; }
+</style>
+</head>
+<body>
+<main>
+<h1>Flow</h1>
+<p class="status"><span class="dot" aria-hidden="true"></span>Not connected</p>
+<p class="note">No destination is set for this launcher, so there is nothing to open.</p>
+</main>
+</body>
+</html>
