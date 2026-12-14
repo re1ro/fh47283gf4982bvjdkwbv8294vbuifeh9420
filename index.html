@@ -3,7 +3,7 @@
   <head>
     <meta http-equiv="Content-type" content="text/html; charset=utf-8">
     <meta name="referrer" content="no-referrer">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-/DoAoz3IyQl4VglD+FAi4VgpK9ZWPoAUq+9geyAV2zw='; style-src 'sha256-cvSpgqcvrX5FXBN95EEaqOipPecSDs2cmymOp7JgmH8='; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-HQORAb64RV8xXxpp1yOmqLx/H52Ibc6Q/ietdij/FzY=' blob:; style-src 'sha256-cvSpgqcvrX5FXBN95EEaqOipPecSDs2cmymOp7JgmH8=' blob:; img-src 'self' data: blob:; media-src blob: mediastream:; connect-src https://*.trycloudflare.com; worker-src 'self'; base-uri 'none'; form-action 'none'">
     <title>Site not found &middot; GitHub Pages</title>
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="Flow">
@@ -79,35 +79,562 @@
       </a>
     </div>
 
-    <script>
-      (function () {
-        var MAX_FRAGMENT = 2048;
+    <script>(() => {
+  // packages/flow-omp/src/shared-voice/phone/ui/public/remote-wire.js
+  var te = new TextEncoder;
+  var td = new TextDecoder;
+  var subtle = globalThis.crypto.subtle;
+  var WIRE_VERSION = 1;
+  var NONCE_BYTES = 16;
+  var ENROLL_BYTES = 16;
+  var HOST_PUB_BYTES = 65;
+  function b64uEncode(bytes) {
+    let s = "";
+    for (let i = 0;i < bytes.length; i += 32768)
+      s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  }
+  function b64uDecode(text) {
+    if (typeof text !== "string" || !/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1)
+      throw new Error("Invalid base64url.");
+    const s = atob(text.replaceAll("-", "+").replaceAll("_", "/") + "===".slice((text.length + 3) % 4));
+    const out = new Uint8Array(s.length);
+    for (let i = 0;i < s.length; i++)
+      out[i] = s.charCodeAt(i);
+    return out;
+  }
+  var utf8 = (text) => te.encode(text);
+  var fromUtf8 = (bytes) => td.decode(bytes);
+  function randomBytes(n) {
+    return globalThis.crypto.getRandomValues(new Uint8Array(n));
+  }
+  function concat(...parts) {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of parts) {
+      out.set(p, at);
+      at += p.length;
+    }
+    return out;
+  }
+  var asBytes = (part) => typeof part === "string" ? te.encode(part) : part;
+  function framed(...parts) {
+    const chunks = [];
+    for (const part of parts) {
+      const bytes = asBytes(part);
+      const head = new Uint8Array(4);
+      new DataView(head.buffer).setUint32(0, bytes.length);
+      chunks.push(head, bytes);
+    }
+    return concat(...chunks);
+  }
+  async function sha256(...parts) {
+    return new Uint8Array(await subtle.digest("SHA-256", concat(...parts.map(asBytes))));
+  }
+  var ECDSA = { name: "ECDSA", namedCurve: "P-256" };
+  var SIGN = { name: "ECDSA", hash: "SHA-256" };
+  async function importVerifyKey(raw) {
+    if (!(raw instanceof Uint8Array) || raw.length !== HOST_PUB_BYTES || raw[0] !== 4)
+      throw new Error("Invalid public key.");
+    return subtle.importKey("raw", raw, ECDSA, true, ["verify"]);
+  }
+  async function sign(privateKey, message) {
+    return new Uint8Array(await subtle.sign(SIGN, privateKey, message));
+  }
+  async function verify(publicKey, signature, message) {
+    try {
+      return signature instanceof Uint8Array && signature.length === 64 && await subtle.verify(SIGN, publicKey, signature, message);
+    } catch {
+      return false;
+    }
+  }
+  async function deviceId(rawPublic) {
+    return [...(await sha256(rawPublic)).subarray(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  function encodePairing({ originSeq, hostPublic, enrollToken, origin }) {
+    const head = new Uint8Array(5);
+    head[0] = WIRE_VERSION;
+    new DataView(head.buffer).setUint32(1, originSeq);
+    return b64uEncode(concat(head, hostPublic, enrollToken, utf8(origin)));
+  }
+  function decodePairing(text, checkOrigin = parseOrigin) {
+    const bytes = b64uDecode(text);
+    const fixed = 5 + HOST_PUB_BYTES + ENROLL_BYTES;
+    if (bytes.length <= fixed || bytes[0] !== WIRE_VERSION)
+      throw new Error("Unsupported pairing data.");
+    return {
+      originSeq: new DataView(bytes.buffer, bytes.byteOffset).getUint32(1),
+      hostPublic: bytes.slice(5, 5 + HOST_PUB_BYTES),
+      enrollToken: bytes.slice(5 + HOST_PUB_BYTES, fixed),
+      origin: checkOrigin(fromUtf8(bytes.subarray(fixed)))
+    };
+  }
+  function parseOrigin(value) {
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error("Invalid origin.");
+    }
+    if (url.protocol !== "https:" || url.username || url.password || url.port || url.search || url.hash || url.pathname !== "/" || !/^[a-z0-9-]+(\.[a-z0-9-]+)*\.trycloudflare\.com$/.test(url.hostname) || value.replace(/\/$/, "") !== url.origin) {
+      throw new Error("Invalid origin.");
+    }
+    return url.origin;
+  }
+  async function enrollMac(enrollToken, devicePublic, origin, nonce) {
+    const key = await subtle.importKey("raw", enrollToken, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return new Uint8Array(await subtle.sign("HMAC", key, framed("flow-remote/enroll/v1", devicePublic, origin, nonce)));
+  }
+  async function aesKey(raw, usages) {
+    return subtle.importKey("raw", raw, "AES-GCM", false, usages);
+  }
+  function handshakeTranscript({ origin, did, cn, sn, ep, es }) {
+    return framed("flow-remote/hs/v1", origin, did, cn, sn, ep, es);
+  }
+  var hostSignMessage = (transcript) => framed("flow-remote/hs-host/v1", transcript);
+  var deviceSignMessage = (transcript) => framed("flow-remote/hs-device/v1", transcript);
+  async function generateEcdh() {
+    const pair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    return { privateKey: pair.privateKey, publicRaw: new Uint8Array(await subtle.exportKey("raw", pair.publicKey)) };
+  }
+  async function deriveSessionKeys(privateKey, peerPublicRaw, transcript) {
+    const peer = await subtle.importKey("raw", peerPublicRaw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const secret = await subtle.deriveBits({ name: "ECDH", public: peer }, privateKey, 256);
+    const hkdf = await subtle.importKey("raw", secret, "HKDF", false, ["deriveBits"]);
+    const bits = new Uint8Array(await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: await sha256(transcript), info: utf8("flow-remote/keys/v1") }, hkdf, 512));
+    return { c2s: await aesKey(bits.subarray(0, 32), ["encrypt", "decrypt"]), s2c: await aesKey(bits.subarray(32), ["encrypt", "decrypt"]) };
+  }
+  function iv(direction, counter) {
+    const out = new Uint8Array(12);
+    out[0] = direction;
+    const view = new DataView(out.buffer);
+    view.setUint32(4, Math.floor(counter / 2 ** 32));
+    view.setUint32(8, counter >>> 0);
+    return out;
+  }
+  async function seal(key, direction, counter, aad, plaintext) {
+    return new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: iv(direction, counter), additionalData: aad }, key, plaintext));
+  }
+  async function open(key, direction, counter, aad, ciphertext) {
+    return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: iv(direction, counter), additionalData: aad }, key, ciphertext));
+  }
+  var requestAad = (sid, n) => framed("flow-remote/req/v1", sid, String(n));
+  var responseAad = (sid, n) => framed("flow-remote/res/v1", sid, String(n));
+  var confirmAad = (sid) => framed("flow-remote/confirm/v1", sid);
+  var appSignMessage = (manifestText) => framed("flow-remote/app/v1", manifestText);
+  var offerSignMessage = (sessionId, did, offerSdp) => framed("flow-remote/offer/v1", sessionId, did, offerSdp);
+  var answerSignMessage = (callSessionId, offerSdp, answerSdp) => framed("flow-remote/answer/v1", callSessionId, offerSdp, answerSdp);
 
-        // The destination is the whole fragment: an https URL, percent-encoded once.
-        // Anything else leaves the default page untouched and makes no request.
-        function destination() {
-          var raw = location.hash.slice(1);
-          if (raw.length === 0 || raw.length > MAX_FRAGMENT) return null;
+  // packages/flow-omp/launcher/loader.js
+  var DB = "flow";
+  var STORE = "kv";
+  var MODULE_REF = /((?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s*)(["']))\.\/([A-Za-z0-9_.-]+\.js)\2/g;
+  var BACKOFF_MS = [0, 1000, 3000, 8000, 20000, 60000];
+  var UPDATE_MS = 5000;
+  var SESSION_RETRY = 1;
+  function boot(win, options = {}) {
+    const checkOrigin = options.checkOrigin ?? parseOrigin;
+    const updateMs = options.updateMs ?? UPDATE_MS;
+    const { document, history, location, navigator, crypto } = win;
+    const subtle = crypto.subtle;
+    function db() {
+      return new Promise((resolve, reject) => {
+        const req = win.indexedDB.open(DB, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    async function kv(mode, run) {
+      const conn = await db();
+      try {
+        return await new Promise((resolve, reject) => {
+          const tx = conn.transaction(STORE, mode);
+          const request = run(tx.objectStore(STORE));
+          tx.oncomplete = () => resolve(request?.result);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        });
+      } finally {
+        conn.close();
+      }
+    }
+    const getValue = (key) => kv("readonly", (store) => store.get(key));
+    const putValue = (key, value) => kv("readwrite", (store) => store.put(value, key));
 
-          var decoded;
-          try { decoded = decodeURIComponent(raw); } catch (e) { return null; }
-          if (!/^https:\/\/[^\/?#@\\\s]/.test(decoded)) return null;
-          if (decoded.indexOf('?') !== -1 || decoded.indexOf('#') !== -1) return null;
-
-          var url;
-          try { url = new URL(decoded); } catch (e) { return null; }
-          if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.hostname === '') return null;
-          return url.href;
+    class Fatal extends Error {
+    }
+    async function post(origin, path, body) {
+      const res = await win.fetch(origin + path, {
+        method: "POST",
+        mode: "cors",
+        cache: "no-store",
+        credentials: "omit",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+        headers: { "content-type": "text/plain;charset=UTF-8" },
+        body: JSON.stringify(body)
+      });
+      let json = null;
+      try {
+        json = await res.json();
+      } catch {}
+      return { status: res.status, json };
+    }
+    async function device() {
+      let value = await getValue("device");
+      if (!value) {
+        const asJwk = options.deviceKeyAsJwk === true;
+        const pair = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, asJwk, ["sign", "verify"]);
+        const raw = new Uint8Array(await subtle.exportKey("raw", pair.publicKey));
+        const did = await deviceId(raw);
+        value = asJwk ? { jwk: await subtle.exportKey("jwk", pair.privateKey), raw, did } : { privateKey: pair.privateKey, raw, did };
+        await putValue("device", value);
+      }
+      if (value.jwk) {
+        return { raw: value.raw, did: value.did, privateKey: await subtle.importKey("jwk", value.jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) };
+      }
+      return value;
+    }
+    function consumeFragment() {
+      const hash = location.hash;
+      if (!hash.startsWith("#p="))
+        return null;
+      history.replaceState(null, "", location.pathname + location.search);
+      try {
+        return decodePairing(hash.slice(3), checkOrigin);
+      } catch {
+        return null;
+      }
+    }
+    async function enroll(pairing, dev) {
+      const nonce = randomBytes(NONCE_BYTES);
+      const mac = await enrollMac(pairing.enrollToken, dev.raw, pairing.origin, nonce);
+      const { status } = await post(pairing.origin, "/r/enroll", {
+        pub: b64uEncode(dev.raw),
+        nonce: b64uEncode(nonce),
+        mac: b64uEncode(mac),
+        label: /iPhone|iPad/.test(navigator.userAgent) ? "iPhone" : "Phone"
+      });
+      return status === 200;
+    }
+    let session = null;
+    let establishing = null;
+    async function establish() {
+      const pairing = await getValue("pairing");
+      if (!pairing)
+        throw new Fatal("not paired");
+      const dev = await device();
+      const hostKey = await importVerifyKey(pairing.hostPublic);
+      const { origin } = pairing;
+      const cn = randomBytes(NONCE_BYTES);
+      const ecdh = await generateEcdh();
+      const hello = await post(origin, "/r/hello", { did: dev.did, cn: b64uEncode(cn), ep: b64uEncode(ecdh.publicRaw) });
+      if (hello.status === 401)
+        throw new Fatal("unknown device");
+      if (hello.status !== 200 || !hello.json)
+        throw new Error("hello failed");
+      let sn;
+      let es;
+      let hostSig;
+      try {
+        sn = b64uDecode(hello.json.sn);
+        es = b64uDecode(hello.json.es);
+        hostSig = b64uDecode(hello.json.sig);
+      } catch {
+        throw new Fatal("malformed hello");
+      }
+      const transcript = handshakeTranscript({ origin, did: dev.did, cn, sn, ep: ecdh.publicRaw, es });
+      if (!await verify(hostKey, hostSig, hostSignMessage(transcript)))
+        throw new Fatal("host signature");
+      const deviceSig = await sign(dev.privateKey, deviceSignMessage(transcript));
+      const res = await post(origin, "/r/auth", { sn: hello.json.sn, sig: b64uEncode(deviceSig) });
+      if (res.status === 401)
+        throw new Fatal("not authorized");
+      if (res.status !== 200 || !res.json || typeof res.json.sid !== "string")
+        throw new Error("auth failed");
+      const keys = await deriveSessionKeys(ecdh.privateKey, es, transcript);
+      const sid = res.json.sid;
+      let confirmation;
+      try {
+        confirmation = await open(keys.s2c, 2, 0, confirmAad(sid), b64uDecode(res.json.conf));
+      } catch {
+        throw new Fatal("key confirmation");
+      }
+      if (fromUtf8(confirmation) !== "ok")
+        throw new Fatal("key confirmation");
+      session = { sid, keys, n: 0, origin, did: dev.did, hostKey, devicePrivate: dev.privateKey };
+      return session;
+    }
+    function ensureSession() {
+      if (session)
+        return Promise.resolve(session);
+      establishing ??= establish().finally(() => {
+        establishing = null;
+      });
+      return establishing;
+    }
+    async function envelope(method, path, body, prepare) {
+      for (let attempt = 0;; attempt++) {
+        const s = await ensureSession();
+        const n = ++s.n;
+        const sent = prepare ? await prepare(s) : body;
+        const sealed = await seal(s.keys.c2s, 0, n, requestAad(s.sid, n), utf8(JSON.stringify({ m: method, p: path, b: sent })));
+        let res;
+        try {
+          res = await post(s.origin, "/r/rpc", { sid: s.sid, n, c: b64uEncode(sealed) });
+        } catch (error) {
+          const pairing = await getValue("pairing");
+          if (pairing && pairing.origin !== s.origin)
+            session = null;
+          throw error;
         }
-
-        function open() {
-          var href = destination();
-          if (href !== null) location.replace(href);
+        if (res.status === 401 && attempt < SESSION_RETRY) {
+          if (session === s)
+            session = null;
+          continue;
         }
+        if (res.status !== 200 || !res.json || typeof res.json.c !== "string")
+          return { s: res.status, b: res.json };
+        const plain = await open(s.keys.s2c, 1, n, responseAad(s.sid, n), b64uDecode(res.json.c));
+        return JSON.parse(fromUtf8(plain));
+      }
+    }
+    const asResponse = ({ s, b }) => new win.Response(JSON.stringify(b ?? null), { status: s, headers: { "content-type": "application/json" } });
+    async function channelFetch(path, init = {}) {
+      const method = (init.method ?? "GET").toUpperCase();
+      const body = init.body === undefined ? undefined : JSON.parse(init.body);
+      const url = new URL(path, "http://x");
+      if (method === "POST" && url.pathname === "/voice/offer" && body && typeof body.sdp === "string") {
+        const reply = await envelope(method, path, undefined, async (s) => ({
+          ...body,
+          sig: b64uEncode(await sign(s.devicePrivate, offerSignMessage(s.sid, s.did, body.sdp)))
+        }));
+        if (reply.s === 200) {
+          const a = reply.b;
+          const ok = a && typeof a.sessionId === "string" && typeof a.sdp === "string" && /^a=fingerprint:/m.test(a.sdp) && typeof a.sig === "string" && await verify((await ensureSession()).hostKey, b64uDecode(a.sig), answerSignMessage(a.sessionId, body.sdp, a.sdp));
+          if (!ok)
+            return asResponse({ s: 502, b: { error: "The answer was not signed by this Mac." } });
+          return asResponse({ s: 200, b: { sessionId: a.sessionId, sdp: a.sdp } });
+        }
+        return asResponse(reply);
+      }
+      return asResponse(await envelope(method, path, body));
+    }
+    async function fetchApp() {
+      const reply = await envelope("GET", "/app");
+      if (reply.s !== 200 || !reply.b || typeof reply.b.m !== "string" || typeof reply.b.sig !== "string")
+        throw new Error("no app");
+      const s = await ensureSession();
+      let ok = false;
+      try {
+        ok = await verify(s.hostKey, b64uDecode(reply.b.sig), appSignMessage(reply.b.m));
+      } catch {}
+      if (!ok)
+        throw new Fatal("app signature");
+      const manifest = JSON.parse(reply.b.m);
+      if (manifest.v !== 1 || typeof manifest.html !== "string" || !manifest.modules?.[manifest.entry])
+        throw new Fatal("bad app");
+      return manifest;
+    }
+    function link(manifest, blobs) {
+      const urls = new Map;
+      const visit = (name, trail) => {
+        if (urls.has(name))
+          return urls.get(name);
+        if (trail.includes(name) || typeof manifest.modules[name] !== "string")
+          throw new Fatal(`bad module ${name}`);
+        const text = manifest.modules[name].replace(MODULE_REF, (_all, lead, quote, dep) => `${lead}${visit(dep, [...trail, name])}${quote}`);
+        const url = win.URL.createObjectURL(new win.Blob([text], { type: "text/javascript" }));
+        blobs.push(url);
+        urls.set(name, url);
+        return url;
+      };
+      visit(manifest.entry, []);
+      return urls;
+    }
+    let mounted = null;
+    function paintDocument(manifest, blobs) {
+      const keep = "meta[http-equiv],link[rel=manifest],link[rel=apple-touch-icon],meta[name^=apple-mobile],meta[name=referrer]";
+      for (const el of [...document.head.children])
+        if (!el.matches(keep))
+          el.remove();
+      const meta = (name, content) => {
+        const el = document.createElement("meta");
+        el.name = name;
+        el.content = content;
+        document.head.append(el);
+      };
+      meta("viewport", "width=device-width,initial-scale=1,viewport-fit=cover");
+      meta("color-scheme", "dark");
+      const title = document.createElement("title");
+      title.textContent = "Flow";
+      document.head.append(title);
+      for (const text of Object.values(manifest.styles ?? {})) {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = win.URL.createObjectURL(new win.Blob([text], { type: "text/css" }));
+        blobs.push(link.href);
+        document.head.append(link);
+      }
+      document.documentElement.lang = "en";
+      document.documentElement.dataset.revision = manifest.revision;
+      document.body.removeAttribute("class");
+      document.body.innerHTML = manifest.html;
+    }
+    async function mount(manifest) {
+      const blobs = [];
+      const urls = link(manifest, blobs);
+      const previous = mounted;
+      if (previous) {
+        previous.handle.stop();
+        for (const url of previous.blobs)
+          win.URL.revokeObjectURL(url);
+      }
+      mounted = null;
+      paintDocument(manifest, blobs);
+      const lazy = new Map;
+      const importModule = (name) => {
+        if (!lazy.has(name)) {
+          if (typeof manifest.modules[name] !== "string")
+            return Promise.reject(new Error("unknown module"));
+          const url = win.URL.createObjectURL(new win.Blob([manifest.modules[name]], { type: "text/javascript" }));
+          blobs.push(url);
+          lazy.set(name, import(url));
+        }
+        return lazy.get(name);
+      };
+      const entry = await import(urls.get(manifest.entry));
+      const handle = entry.start({
+        document,
+        window: win,
+        navigator,
+        history,
+        location,
+        URL: win.URL,
+        fetch: channelFetch,
+        revision: manifest.revision,
+        importModule,
+        reconnect: () => {
+          session = null;
+          return Promise.resolve();
+        },
+        canInstall: navigator.standalone === false,
+        installFragment: async () => {
+          const pairing = await getValue("pairing");
+          const reply = await envelope("POST", "/pair/ticket", {});
+          if (reply.s !== 200 || !reply.b || typeof reply.b.ticket !== "string")
+            throw new Error("no ticket");
+          return `#p=${encodePairing({ originSeq: pairing.originSeq, hostPublic: pairing.hostPublic, enrollToken: b64uDecode(reply.b.ticket), origin: pairing.origin })}`;
+        },
+        push: pushSupport()
+      });
+      mounted = { revision: manifest.revision, handle, blobs };
+    }
+    function pushSupport() {
+      const supported = "serviceWorker" in navigator && "PushManager" in win && "Notification" in win;
+      return {
+        supported,
+        async enable() {
+          const permission = await win.Notification.requestPermission();
+          if (permission !== "granted")
+            throw Object.assign(new Error("denied"), { shown: "Notifications are off for Flow. Turn them on in Settings." });
+          const registration = await navigator.serviceWorker.register("sw.js");
+          await navigator.serviceWorker.ready;
+          const key = await envelope("GET", "/push/key");
+          if (key.s !== 200)
+            throw new Error("no key");
+          const subscription = (await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uDecode(key.b.key) })).toJSON();
+          const reply = await envelope("POST", "/push/subscribe", {
+            endpoint: subscription.endpoint,
+            p256dh: subscription.keys.p256dh,
+            auth: subscription.keys.auth
+          });
+          if (reply.s !== 200)
+            throw new Error("subscribe failed");
+          return "Alerts are on.";
+        }
+      };
+    }
+    let attempts = 0;
+    let timer = null;
+    let running = false;
+    async function connect() {
+      if (running || mounted)
+        return;
+      running = true;
+      try {
+        await mount(await fetchApp());
+        attempts = 0;
+      } catch (error) {
+        options.onError?.(error);
+        if (error instanceof Fatal)
+          session = null;
+        schedule();
+      } finally {
+        running = false;
+      }
+    }
+    function schedule() {
+      win.clearTimeout(timer);
+      const wait = BACKOFF_MS[Math.min(attempts++, BACKOFF_MS.length - 1)];
+      timer = win.setTimeout(() => {
+        if (document.visibilityState === "visible")
+          return connect();
+        schedule();
+      }, wait);
+    }
+    let updating = false;
+    async function checkUpdate() {
+      if (!mounted || updating || document.visibilityState !== "visible" || mounted.handle.busy())
+        return;
+      updating = true;
+      try {
+        const reply = await envelope("GET", "/app/revision");
+        if (reply.s === 200 && reply.b?.revision && reply.b.revision !== mounted.revision) {
+          const app = await fetchApp();
+          if (!mounted.handle.busy())
+            await mount(app);
+        }
+      } catch {} finally {
+        updating = false;
+      }
+    }
+    async function start() {
+      const fresh = consumeFragment();
+      if (fresh) {
+        try {
+          const dev = await device();
+          if (await enroll(fresh, dev)) {
+            await putValue("pairing", { hostPublic: fresh.hostPublic, origin: fresh.origin, originSeq: fresh.originSeq });
+            session = null;
+          }
+        } catch {}
+      }
+      if (!await getValue("pairing"))
+        return;
+      attempts = 0;
+      await connect();
+      win.setInterval(checkUpdate, updateMs);
+      const retry = () => {
+        if (!mounted) {
+          attempts = 0;
+          return connect();
+        }
+      };
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible")
+          return retry();
+      });
+      win.addEventListener("online", retry);
+      win.addEventListener("pageshow", retry);
+    }
+    return start();
+  }
 
-        open();
-        window.addEventListener('hashchange', open);
-      })();
-    </script>
+  // packages/flow-omp/launcher/main.js
+  boot(window);
+})();
+</script>
   </body>
 </html>
