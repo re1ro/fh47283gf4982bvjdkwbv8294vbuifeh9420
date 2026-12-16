@@ -3,10 +3,10 @@
   <head>
     <meta http-equiv="Content-type" content="text/html; charset=utf-8">
     <meta name="referrer" content="no-referrer">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-HQORAb64RV8xXxpp1yOmqLx/H52Ibc6Q/ietdij/FzY=' blob:; style-src 'sha256-cvSpgqcvrX5FXBN95EEaqOipPecSDs2cmymOp7JgmH8=' blob:; img-src 'self' data: blob:; media-src blob: mediastream:; connect-src https://*.trycloudflare.com; worker-src 'self'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-m4lv6jjiW/p1LM+aaNh8KNIvFGHdm6SZXngUHfKDFQ4=' blob:; style-src 'sha256-cvSpgqcvrX5FXBN95EEaqOipPecSDs2cmymOp7JgmH8=' blob:; img-src 'self' data: blob:; media-src blob: mediastream:; connect-src https://*.trycloudflare.com; worker-src 'self'; base-uri 'none'; form-action 'none'">
     <title>Site not found &middot; GitHub Pages</title>
     <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-title" content="Flow">
+    <meta name="apple-mobile-web-app-title" content="ORTA">
     <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
     <style type="text/css" media="screen">
       body {
@@ -232,9 +232,11 @@
   var BACKOFF_MS = [0, 1000, 3000, 8000, 20000, 60000];
   var UPDATE_MS = 5000;
   var SESSION_RETRY = 1;
+  var LOCKOUT_MS = 30000;
   function boot(win, options = {}) {
     const checkOrigin = options.checkOrigin ?? parseOrigin;
     const updateMs = options.updateMs ?? UPDATE_MS;
+    const lockoutMs = options.lockoutMs ?? LOCKOUT_MS;
     const { document, history, location, navigator, crypto } = win;
     const subtle = crypto.subtle;
     function db() {
@@ -263,6 +265,9 @@
     const putValue = (key, value) => kv("readwrite", (store) => store.put(value, key));
 
     class Fatal extends Error {
+    }
+
+    class Refused extends Error {
     }
     async function post(origin, path, body) {
       const res = await win.fetch(origin + path, {
@@ -320,6 +325,7 @@
     }
     let session = null;
     let establishing = null;
+    let lockout = null;
     async function establish() {
       const pairing = await getValue("pairing");
       if (!pairing)
@@ -332,6 +338,8 @@
       const hello = await post(origin, "/r/hello", { did: dev.did, cn: b64uEncode(cn), ep: b64uEncode(ecdh.publicRaw) });
       if (hello.status === 401)
         throw new Fatal("unknown device");
+      if (hello.status === 429)
+        throw new Refused("too many attempts");
       if (hello.status !== 200 || !hello.json)
         throw new Error("hello failed");
       let sn;
@@ -351,6 +359,8 @@
       const res = await post(origin, "/r/auth", { sn: hello.json.sn, sig: b64uEncode(deviceSig) });
       if (res.status === 401)
         throw new Fatal("not authorized");
+      if (res.status === 429)
+        throw new Refused("too many attempts");
       if (res.status !== 200 || !res.json || typeof res.json.sid !== "string")
         throw new Error("auth failed");
       const keys = await deriveSessionKeys(ecdh.privateKey, es, transcript);
@@ -369,7 +379,16 @@
     function ensureSession() {
       if (session)
         return Promise.resolve(session);
-      establishing ??= establish().finally(() => {
+      if (lockout) {
+        if (win.performance.now() < lockout.until)
+          return Promise.reject(new lockout.kind(lockout.message));
+        lockout = null;
+      }
+      establishing ??= establish().catch((error) => {
+        if (error instanceof Fatal || error instanceof Refused)
+          lockout = { until: win.performance.now() + lockoutMs, kind: error.constructor, message: error.message };
+        throw error;
+      }).finally(() => {
         establishing = null;
       });
       return establishing;
@@ -468,7 +487,7 @@
       meta("viewport", "width=device-width,initial-scale=1,viewport-fit=cover");
       meta("color-scheme", "dark");
       const title = document.createElement("title");
-      title.textContent = "Flow";
+      title.textContent = "ORTA";
       document.head.append(title);
       for (const text of Object.values(manifest.styles ?? {})) {
         const link = document.createElement("link");
@@ -538,7 +557,7 @@
         async enable() {
           const permission = await win.Notification.requestPermission();
           if (permission !== "granted")
-            throw Object.assign(new Error("denied"), { shown: "Notifications are off for Flow. Turn them on in Settings." });
+            throw Object.assign(new Error("denied"), { shown: "Notifications are off for ORTA. Turn them on in Settings." });
           const registration = await navigator.serviceWorker.register("sw.js");
           await navigator.serviceWorker.ready;
           const key = await envelope("GET", "/push/key");
@@ -608,6 +627,7 @@
           if (await enroll(fresh, dev)) {
             await putValue("pairing", { hostPublic: fresh.hostPublic, origin: fresh.origin, originSeq: fresh.originSeq });
             session = null;
+            lockout = null;
           }
         } catch {}
       }

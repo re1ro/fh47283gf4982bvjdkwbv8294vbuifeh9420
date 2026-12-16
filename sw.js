@@ -43,7 +43,7 @@ async function onPush(event) {
 			await remember(data);
 		} catch {}
 	}
-	await self.registration.showNotification("Flow reconnected", { body: "Open Flow to continue.", tag: "flow-reconnect" });
+	await self.registration.showNotification("ORTA reconnected", { body: "Open ORTA to continue.", tag: "flow-reconnect" });
 }
 
 self.addEventListener("push", (event) => event.waitUntil(onPush(event)));
