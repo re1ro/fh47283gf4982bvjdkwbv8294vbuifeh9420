@@ -3,7 +3,7 @@
   <head>
     <meta http-equiv="Content-type" content="text/html; charset=utf-8">
     <meta name="referrer" content="no-referrer">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-m4lv6jjiW/p1LM+aaNh8KNIvFGHdm6SZXngUHfKDFQ4=' blob:; style-src 'sha256-cvSpgqcvrX5FXBN95EEaqOipPecSDs2cmymOp7JgmH8=' blob:; img-src 'self' data: blob:; media-src blob: mediastream:; connect-src https://*.trycloudflare.com; worker-src 'self'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-g1pshm2VB+9HhL5s+R6BN3wOJT/15+V0KuMlFZZnBvE=' blob:; style-src 'sha256-cvSpgqcvrX5FXBN95EEaqOipPecSDs2cmymOp7JgmH8=' blob:; img-src 'self' data: blob:; media-src blob: mediastream:; connect-src https://*.trycloudflare.com; worker-src 'self'; base-uri 'none'; form-action 'none'">
     <title>Site not found &middot; GitHub Pages</title>
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="ORTA">
@@ -230,7 +230,10 @@
   var STORE = "kv";
   var MODULE_REF = /((?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s*)(["']))\.\/([A-Za-z0-9_.-]+\.js)\2/g;
   var BACKOFF_MS = [0, 1000, 3000, 8000, 20000, 60000];
-  var UPDATE_MS = 5000;
+  var UPDATE_MS = 1000;
+  var LEGACY_UPDATE_MS = 5000;
+  var CONTROLLERS = ["remote-app.js", "voice.js", "media.js", "chat.js", "protocol.js", "portal-call.js"];
+  var coldSource = (app) => [app.entry, app.html, ...CONTROLLERS.map((name) => app.modules[name])];
   var SESSION_RETRY = 1;
   var LOCKOUT_MS = 30000;
   function boot(win, options = {}) {
@@ -473,7 +476,7 @@
       return urls;
     }
     let mounted = null;
-    function paintDocument(manifest, blobs) {
+    function paintDocument(manifest) {
       const keep = "meta[http-equiv],link[rel=manifest],link[rel=apple-touch-icon],meta[name^=apple-mobile],meta[name=referrer]";
       for (const el of [...document.head.children])
         if (!el.matches(keep))
@@ -489,66 +492,143 @@
       const title = document.createElement("title");
       title.textContent = "ORTA";
       document.head.append(title);
-      for (const text of Object.values(manifest.styles ?? {})) {
-        const link = document.createElement("link");
-        link.rel = "stylesheet";
-        link.href = win.URL.createObjectURL(new win.Blob([text], { type: "text/css" }));
-        blobs.push(link.href);
-        document.head.append(link);
-      }
       document.documentElement.lang = "en";
       document.documentElement.dataset.revision = manifest.revision;
       document.body.removeAttribute("class");
       document.body.innerHTML = manifest.html;
     }
-    async function mount(manifest) {
+    function assetsOf(manifest) {
       const blobs = [];
-      const urls = link(manifest, blobs);
-      const previous = mounted;
-      if (previous) {
-        previous.handle.stop();
-        for (const url of previous.blobs)
+      const styles = [];
+      const dispose = () => {
+        for (const style of styles)
+          style.remove();
+        for (const url of blobs)
           win.URL.revokeObjectURL(url);
-      }
-      mounted = null;
-      paintDocument(manifest, blobs);
-      const lazy = new Map;
-      const importModule = (name) => {
-        if (!lazy.has(name)) {
-          if (typeof manifest.modules[name] !== "string")
-            return Promise.reject(new Error("unknown module"));
-          const url = win.URL.createObjectURL(new win.Blob([manifest.modules[name]], { type: "text/javascript" }));
-          blobs.push(url);
-          lazy.set(name, import(url));
-        }
-        return lazy.get(name);
       };
-      const entry = await import(urls.get(manifest.entry));
-      const handle = entry.start({
-        document,
-        window: win,
-        navigator,
-        history,
-        location,
-        URL: win.URL,
-        fetch: channelFetch,
-        revision: manifest.revision,
+      let urls;
+      try {
+        urls = link(manifest, blobs);
+      } catch (error) {
+        dispose();
+        throw error;
+      }
+      const imports = new Map;
+      const importModule = (name) => {
+        if (!imports.has(name)) {
+          let url = urls.get(name);
+          if (!url) {
+            if (typeof manifest.modules[name] !== "string")
+              return Promise.reject(new Error("unknown module"));
+            url = win.URL.createObjectURL(new win.Blob([manifest.modules[name]], { type: "text/javascript" }));
+            blobs.push(url);
+          }
+          imports.set(name, import(url));
+        }
+        return imports.get(name);
+      };
+      const loadStyles = (staged) => Promise.all(Object.values(manifest.styles ?? {}).map((text) => {
+        if (typeof text !== "string")
+          throw new Error("bad stylesheet");
+        const style = document.createElement("link");
+        style.rel = "stylesheet";
+        style.href = win.URL.createObjectURL(new win.Blob([text], { type: "text/css" }));
+        if (staged)
+          style.media = "not all";
+        blobs.push(style.href);
+        styles.push(style);
+        const ready = staged ? Promise.withResolvers() : undefined;
+        if (ready) {
+          style.onload = ready.resolve;
+          style.onerror = () => ready.reject(new Error("stylesheet could not be loaded"));
+        }
+        document.head.append(style);
+        return ready?.promise;
+      }));
+      return {
         importModule,
-        reconnect: () => {
-          session = null;
-          return Promise.resolve();
-        },
-        canInstall: navigator.standalone === false,
-        installFragment: async () => {
-          const pairing = await getValue("pairing");
-          const reply = await envelope("POST", "/pair/ticket", {});
-          if (reply.s !== 200 || !reply.b || typeof reply.b.ticket !== "string")
-            throw new Error("no ticket");
-          return `#p=${encodePairing({ originSeq: pairing.originSeq, hostPublic: pairing.hostPublic, enrollToken: b64uDecode(reply.b.ticket), origin: pairing.origin })}`;
-        },
-        push: pushSupport()
-      });
-      mounted = { revision: manifest.revision, handle, blobs };
+        loadStyles,
+        dispose,
+        show(value) {
+          for (const style of styles)
+            style.media = value ? "all" : "not all";
+        }
+      };
+    }
+    async function mount(manifest, previous = null) {
+      const assets = assetsOf(manifest);
+      try {
+        const entry = await assets.importModule(manifest.entry);
+        if (typeof entry.start !== "function")
+          throw new Error("bad app entry");
+        if (previous?.handle.busy())
+          return;
+        previous?.handle.stop();
+        previous?.assets.dispose();
+        mounted = null;
+        paintDocument(manifest);
+        await assets.loadStyles(false);
+        const handle = entry.start({
+          document,
+          window: win,
+          navigator,
+          history,
+          location,
+          URL: win.URL,
+          fetch: channelFetch,
+          revision: manifest.revision,
+          importModule: assets.importModule,
+          reconnect: () => {
+            session = null;
+            return Promise.resolve();
+          },
+          canInstall: navigator.standalone === false,
+          installFragment: async () => {
+            const pairing = await getValue("pairing");
+            const reply = await envelope("POST", "/pair/ticket", {});
+            if (reply.s !== 200 || !reply.b || typeof reply.b.ticket !== "string")
+              throw new Error("no ticket");
+            return `#p=${encodePairing({ originSeq: pairing.originSeq, hostPublic: pairing.hostPublic, enrollToken: b64uDecode(reply.b.ticket), origin: pairing.origin })}`;
+          },
+          push: pushSupport()
+        });
+        mounted = { revision: manifest.revision, handle, assets, coldSource: coldSource(manifest) };
+      } finally {
+        if (mounted?.assets !== assets)
+          assets.dispose();
+      }
+    }
+    async function hotSwap(manifest, previous) {
+      if (coldSource(manifest).some((text, i) => text !== previous.coldSource[i])) {
+        previous.handle.setReopen?.(true);
+        throw new Error("Reopen ORTA to load the phone controller update");
+      }
+      const assets = assetsOf(manifest);
+      try {
+        const [entry] = await Promise.all([assets.importModule(manifest.entry), assets.loadStyles(true)]);
+        if (typeof entry.start !== "function")
+          throw new Error("bad app entry");
+        const applied = await previous.handle.update({
+          revision: manifest.revision,
+          importModule: assets.importModule,
+          applyStyles() {
+            previous.assets.show(false);
+            assets.show(true);
+            return () => {
+              assets.show(false);
+              previous.assets.show(true);
+            };
+          }
+        });
+        if (!applied)
+          return;
+        mounted = { ...previous, revision: manifest.revision, assets };
+        document.documentElement.dataset.revision = manifest.revision;
+        previous.assets.dispose();
+      } finally {
+        if (mounted.assets !== assets)
+          assets.dispose();
+      }
     }
     function pushSupport() {
       const supported = "serviceWorker" in navigator && "PushManager" in win && "Notification" in win;
@@ -604,18 +684,35 @@
       }, wait);
     }
     let updating = false;
+    let rejectedRevision;
     async function checkUpdate() {
-      if (!mounted || updating || document.visibilityState !== "visible" || mounted.handle.busy())
+      const previous = mounted;
+      if (!previous || updating || document.visibilityState !== "visible" || !previous.handle.hot && previous.handle.busy())
         return;
       updating = true;
+      let app;
       try {
         const reply = await envelope("GET", "/app/revision");
-        if (reply.s === 200 && reply.b?.revision && reply.b.revision !== mounted.revision) {
-          const app = await fetchApp();
-          if (!mounted.handle.busy())
-            await mount(app);
+        const revision = reply.b?.revision;
+        if (reply.s !== 200 || !revision || revision === rejectedRevision)
+          return;
+        if (revision === previous.revision) {
+          rejectedRevision = undefined;
+          previous.handle.setReopen?.(false);
+          return;
         }
-      } catch {} finally {
+        app = await fetchApp();
+        if (app.revision === previous.revision || app.revision === rejectedRevision || document.visibilityState !== "visible")
+          return;
+        if (previous.handle.hot)
+          await hotSwap(app, previous);
+        else
+          await mount(app, previous);
+      } catch (error) {
+        if (app)
+          rejectedRevision = app.revision;
+        options.onError?.(error);
+      } finally {
         updating = false;
       }
     }
@@ -635,7 +732,14 @@
         return;
       attempts = 0;
       await connect();
-      win.setInterval(checkUpdate, updateMs);
+      const coldTicks = Math.ceil((options.updateMs ?? LEGACY_UPDATE_MS) / updateMs);
+      let ticks = 0;
+      win.setInterval(() => {
+        if (mounted?.handle.hot || ++ticks >= coldTicks) {
+          ticks = 0;
+          checkUpdate();
+        }
+      }, updateMs);
       const retry = () => {
         if (!mounted) {
           attempts = 0;
@@ -644,7 +748,7 @@
       };
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible")
-          return retry();
+          return mounted ? checkUpdate() : retry();
       });
       win.addEventListener("online", retry);
       win.addEventListener("pageshow", retry);
